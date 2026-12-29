@@ -132,6 +132,21 @@ async function buy(i) {
   }
 }
 
+// ---------- Đình chỉ ----------
+function activeBans() {
+  db.bans ??= {};
+  for (const [id, ban] of Object.entries(db.bans)) if (ban.until <= Date.now()) delete db.bans[id];
+  return db.bans;
+}
+
+// "30s", "10p", "2t", "1t30p" -> mili giây (sai định dạng trả về 0)
+function parseTime(text) {
+  const value = (text || '').toLowerCase().replace(/\s/g, '');
+  if (!/^(\d{1,5}[spt])+$/.test(value)) return 0;
+  const unit = { s: 1000, p: 60000, t: 3600000 };
+  return [...value.matchAll(/(\d+)([spt])/g)].reduce((sum, m) => sum + Number(m[1]) * unit[m[2]], 0);
+}
+
 // ---------- Lệnh ----------
 const admin = (name, desc) => new SlashCommandBuilder()
   .setName(name).setDescription(desc).setDefaultMemberPermissions(P.Administrator);
@@ -143,6 +158,11 @@ const commands = [
   admin('checkpay', 'Liên kết kênh SePay hoặc duyệt đơn thủ công')
     .addStringOption(o => o.setName('ma').setDescription('Mã đơn cần duyệt tay')),
   admin('botcheck', 'Đọc thông báo nhận tiền trong kênh này và cấp role'),
+  admin('dongphong', 'Đóng phòng vi phạm (gõ trong phòng đó)')
+    .addBooleanOption(o => o.setName('dinhchi').setDescription('Có đình chỉ tạo phòng không').setRequired(true))
+    .addStringOption(o => o.setName('thoigian').setDescription('Ví dụ: 30s, 10p, 2t, 1t30p'))
+    .addStringOption(o => o.setName('lydo').setDescription('Lý do').setMaxLength(200)),
+  admin('huydinhchi', 'Huỷ đình chỉ tạo phòng'),
   new SlashCommandBuilder().setName('moi').setDescription('Mời người vào phòng của bạn')
     .addUserOption(o => o.setName('user').setDescription('Người được mời').setRequired(true)),
   new SlashCommandBuilder().setName('kick').setDescription('Đưa người ra khỏi phòng của bạn')
@@ -183,6 +203,35 @@ async function handle(i) {
       let count = 0;
       for (const m of [...messages.values()].reverse()) if (await checkPayment(m)) count++;
       return i.editReply(`Đã kiểm tra ${messages.size} tin nhắn, cấp role cho ${count} đơn. Từ giờ bot tự theo dõi kênh này.`);
+    }
+    if (cmd === 'dongphong') {
+      const isVoice = Boolean(db.voice[i.channelId]);
+      const ownerId = isVoice ? db.voice[i.channelId] : i.channel.topic?.match(/^owner:(\d+)$/)?.[1];
+      if (!ownerId) return i.editReply('Hãy gõ lệnh này trong phòng do thành viên tạo.');
+      const suspend = i.options.getBoolean('dinhchi');
+      const duration = parseTime(i.options.getString('thoigian'));
+      if (suspend && !duration) return i.editReply('Nhập thời gian đình chỉ, ví dụ: 30s, 10p, 2t.');
+      const reason = i.options.getString('lydo') || 'Vi phạm nội quy';
+      const owner = await client.users.fetch(ownerId);
+      let note = `🔒 Phòng của bạn trong **${guild.name}** đã bị admin đóng. Lý do: ${reason}.`;
+      if (suspend) {
+        const until = Date.now() + duration;
+        activeBans()[ownerId] = { until, name: owner.username, reason };
+        save();
+        note += ` Bạn bị đình chỉ tạo phòng, hết hạn <t:${Math.ceil(until / 1000)}:R>.`;
+      }
+      await owner.send(note).catch(() => {});
+      await i.editReply('Đang đóng phòng...');
+      return isVoice ? closeVoice(guild, i.channelId) : i.channel.delete();
+    }
+    if (cmd === 'huydinhchi') {
+      const list = Object.entries(activeBans()).slice(0, 25);
+      if (!list.length) return i.editReply('Không có ai đang bị đình chỉ.');
+      const menu = new StringSelectMenuBuilder().setCustomId('unban').setPlaceholder('Chọn người cần huỷ đình chỉ')
+        .addOptions(list.map(([value, b]) => ({
+          value, label: b.name, description: `Còn ${Math.ceil((b.until - Date.now()) / 60000)} phút - ${b.reason}`.slice(0, 100),
+        })));
+      return i.editReply({ content: 'Danh sách đang bị đình chỉ:', components: [row(menu)] });
     }
     // /moi, /kick và /ketthuc
     if (i.channel.topic !== `owner:${user.id}`) return i.editReply('Chỉ chủ phòng dùng được lệnh này trong phòng của mình.');
@@ -229,9 +278,23 @@ async function handle(i) {
     await i.deferReply({ flags: EPHEMERAL });
     return buy(i);
   }
+  if (i.isStringSelectMenu() && i.customId === 'unban') {
+    await i.deferUpdate();
+    if (!i.memberPermissions.has(P.Administrator)) return;
+    const id = i.values[0];
+    delete activeBans()[id];
+    save();
+    const target = await client.users.fetch(id);
+    await target.send(`✅ Bạn đã được huỷ đình chỉ tạo phòng trong **${guild.name}**.`).catch(() => {});
+    return i.editReply({ content: `Đã huỷ đình chỉ <@${id}>.`, components: [] });
+  }
   if (!i.isButton()) return;
   await i.deferReply({ flags: EPHEMERAL });
   const [action, arg] = i.customId.split(':');
+
+  if (action === 'new' && activeBans()[user.id]) {
+    return i.editReply(`Bạn đang bị đình chỉ tạo phòng, hết hạn <t:${Math.ceil(db.bans[user.id].until / 1000)}:R>.`);
+  }
 
   if (action === 'new' && arg === 'ticket') {
     const old = (await guild.channels.fetch()).find(c => c?.topic === `owner:${user.id}`);
