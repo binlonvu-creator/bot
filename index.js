@@ -105,7 +105,7 @@ async function buy(i) {
     code = 'DH' + Array.from({ length: 3 }, () => letters[Math.floor(Math.random() * letters.length)]).join('');
   } while (db.orders[code]);
 
-  db.orders[code] = { userId: i.user.id, product: key, channelId: null };
+  db.orders[code] = { userId: i.user.id, product: key, channelId: null, createdAt: Date.now() };
   try {
     await i.member.roles.add(await getRole(i.guild, TEMP_ROLE));
     const room = await createRoom(i.guild, `mua-${i.user.username}`, i.user.id);
@@ -142,6 +142,7 @@ const commands = [
   admin('pay', 'Tạo bảng bán role'),
   admin('checkpay', 'Liên kết kênh SePay hoặc duyệt đơn thủ công')
     .addStringOption(o => o.setName('ma').setDescription('Mã đơn cần duyệt tay')),
+  admin('botcheck', 'Đọc thông báo nhận tiền trong kênh này và cấp role'),
   new SlashCommandBuilder().setName('moi').setDescription('Mời người vào phòng của bạn')
     .addUserOption(o => o.setName('user').setDescription('Người được mời').setRequired(true)),
   new SlashCommandBuilder().setName('ketthuc').setDescription('Kết thúc phòng của bạn'),
@@ -172,6 +173,14 @@ async function handle(i) {
       db.payChannel = i.channelId;
       save();
       return i.editReply(`Đã liên kết kênh này với SePay. Đơn đang chờ: ${Object.keys(db.orders).join(', ') || 'không có'}`);
+    }
+    if (cmd === 'botcheck') {
+      db.payChannel = i.channelId;
+      save();
+      const messages = await i.channel.messages.fetch({ limit: 100 });
+      let count = 0;
+      for (const m of [...messages.values()].reverse()) if (await checkPayment(m)) count++;
+      return i.editReply(`Đã kiểm tra ${messages.size} tin nhắn, cấp role cho ${count} đơn. Từ giờ bot tự theo dõi kênh này.`);
     }
     // /moi và /ketthuc
     if (i.channel.topic !== `owner:${user.id}`) return i.editReply('Chỉ chủ phòng dùng được lệnh này trong phòng của mình.');
@@ -248,18 +257,18 @@ client.on(Events.InteractionCreate, async i => {
 });
 
 // ---------- Đọc thông báo SePay ----------
-client.on(Events.MessageCreate, async msg => {
-  if (msg.channelId !== db.payChannel) return;
+async function checkPayment(msg) {
   // Chỉ đọc tin của bot/webhook khác, bỏ qua tin người thường gõ
   if (msg.author.id === client.user.id || !(msg.author.bot || msg.webhookId)) return;
   const text = [
     msg.content,
     ...msg.embeds.flatMap(e => [e.title, e.description, e.footer?.text,
       ...e.fields.map(f => `${f.name}: ${f.value}`)]),
-  ].filter(Boolean).join('\n').replace(/[*`_|]/g, '');
+  ].filter(Boolean).join('\n').normalize('NFC').replace(/[*`_|]/g, '');
   console.log('Tin SePay:\n' + text);
 
-  const code = Object.keys(db.orders).find(c => text.toUpperCase().includes(c));
+  const code = Object.keys(db.orders).find(c =>
+    text.toUpperCase().includes(c) && msg.createdTimestamp >= (db.orders[c].createdAt || 0));
   if (!code) return;
   const num = '(\\d{1,3}(?:[.,]\\d{3})+|\\d{4,})';
   const found = text.match(new RegExp(`\\+\\s*${num}`)) ||
@@ -267,9 +276,14 @@ client.on(Events.MessageCreate, async msg => {
   const amount = found ? Number(found[1].replace(/[.,]/g, '')) : 0;
   const price = PRODUCTS[db.orders[code].product].price;
   if (amount < price) {
-    return notifyAdmin(msg.guild, `⚠️ Đơn ${code}: nhận ${money(amount)}, cần ${money(price)}. Kiểm tra lại, duyệt tay bằng /checkpay ma:${code}`);
+    await notifyAdmin(msg.guild, `⚠️ Đơn ${code}: nhận ${money(amount)}, cần ${money(price)}. Kiểm tra lại, duyệt tay bằng /checkpay ma:${code}`);
+    return false;
   }
-  await fulfill(msg.guild, code);
+  return fulfill(msg.guild, code);
+}
+
+client.on(Events.MessageCreate, async msg => {
+  if (msg.channelId === db.payChannel) await checkPayment(msg).catch(console.error);
 });
 
 // ---------- Voice ----------
@@ -290,6 +304,14 @@ client.once(Events.ClientReady, async () => {
   // Dọn phòng voice còn sót sau khi khởi động lại
   for (const [id, owner] of Object.entries(db.voice)) {
     if (guild.voiceStates.cache.get(owner)?.channelId !== id) await closeVoice(guild, id);
+  }
+  // Đọc lại thông báo nhận được lúc bot tắt
+  if (db.payChannel) {
+    try {
+      const channel = await guild.channels.fetch(db.payChannel);
+      const messages = await channel.messages.fetch({ limit: 100 });
+      for (const m of [...messages.values()].reverse()) await checkPayment(m);
+    } catch (e) { console.error('Không đọc được kênh thanh toán:', e.message); }
   }
   console.log(`Bot đã chạy: ${client.user.tag}`);
 });
