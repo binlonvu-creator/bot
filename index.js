@@ -188,17 +188,35 @@ async function handle(i) {
     if (i.channel.topic !== `owner:${user.id}`) return i.editReply('Chỉ chủ phòng dùng được lệnh này trong phòng của mình.');
     if (cmd === 'moi') {
       const target = i.options.getUser('user');
-      await i.channel.permissionOverwrites.edit(target, { ViewChannel: true, SendMessages: true, ReadMessageHistory: true });
-      await i.channel.send(`<@${target.id}> đã được mời vào phòng.`);
-      const sent = await target.send(
-        `📩 <@${user.id}> đã mời bạn vào phòng <#${i.channelId}> trong server **${guild.name}**.`,
-      ).then(() => true, () => false);
-      return i.editReply(sent ? 'Đã mời và gửi tin nhắn riêng.' : 'Đã mời, nhưng người này đang chặn tin nhắn riêng.');
+      if (target.bot || target.id === user.id) return i.editReply('Không thể mời người này.');
+      const key = `${i.channelId}:${target.id}`;
+      db.invites ??= {};
+      db.invites[key] = true;
+      save();
+      try {
+        await target.send({
+          content: `📩 <@${user.id}> mời bạn vào phòng **${i.channel.name}** trong server **${guild.name}**.`,
+          components: [row(
+            btn(`inv:yes:${i.channelId}`, 'Đồng ý', ButtonStyle.Success),
+            btn(`inv:no:${i.channelId}`, 'Từ chối', ButtonStyle.Danger),
+          )],
+        });
+      } catch {
+        delete db.invites[key];
+        save();
+        return i.editReply('Không gửi được lời mời vì người này đang chặn tin nhắn riêng.');
+      }
+      return i.editReply('Đã gửi lời mời, đang chờ trả lời.');
     }
     if (cmd === 'kick') {
       const target = i.options.getUser('user');
       if (target.id === user.id || target.id === client.user.id) return i.editReply('Không thể kick chủ phòng hoặc bot.');
-      if (!i.channel.permissionOverwrites.cache.has(target.id)) return i.editReply('Người này chưa được mời vào phòng.');
+      const key = `${i.channelId}:${target.id}`;
+      const pending = db.invites?.[key];
+      if (pending) { delete db.invites[key]; save(); }
+      if (!i.channel.permissionOverwrites.cache.has(target.id)) {
+        return i.editReply(pending ? 'Đã huỷ lời mời.' : 'Người này chưa được mời vào phòng.');
+      }
       await i.channel.permissionOverwrites.delete(target.id);
       await i.channel.send(`<@${target.id}> đã bị đưa ra khỏi phòng.`);
       return i.editReply('Đã kick.');
@@ -240,6 +258,24 @@ async function handle(i) {
       if (db.voice[room.id] && guild.voiceStates.cache.get(user.id)?.channelId !== room.id) closeVoice(guild, room.id);
     }, 120000);
     return i.editReply(`Vào phòng: <#${room.id}>. Khi bạn ngắt kết nối, phòng sẽ kết thúc.`);
+  }
+
+  if (action === 'inv') {
+    const channelId = i.customId.split(':')[2];
+    const key = `${channelId}:${user.id}`;
+    if (!db.invites?.[key]) return i.editReply('Lời mời này không còn hiệu lực.');
+    const room = await client.channels.fetch(channelId).catch(() => null);
+    delete db.invites[key];
+    save();
+    await i.message.edit({ components: [] }).catch(() => {});
+    if (!room) return i.editReply('Phòng đã kết thúc.');
+    if (arg === 'no') {
+      await room.send(`<@${user.id}> đã từ chối lời mời.`);
+      return i.editReply('Bạn đã từ chối.');
+    }
+    await room.permissionOverwrites.edit(user.id, { ViewChannel: true, SendMessages: true, ReadMessageHistory: true });
+    await room.send(`<@${user.id}> đã đồng ý và vào phòng.`);
+    return i.editReply(`Bạn đã vào phòng: <#${room.id}>`);
   }
 
   const order = db.orders[arg];
