@@ -234,7 +234,7 @@ async function handle(i) {
       return i.editReply({ content: 'Danh sách đang bị đình chỉ:', components: [row(menu)] });
     }
     // /moi, /kick và /ketthuc
-    if (i.channel.topic !== `owner:${user.id}`) return i.editReply('Chỉ chủ phòng dùng được lệnh này trong phòng của mình.');
+    if (i.channel.topic !== `owner:${user.id}` && db.voice[i.channelId] !== user.id) return i.editReply('Chỉ chủ phòng dùng được lệnh này trong phòng của mình.');
     if (cmd === 'moi') {
       const target = i.options.getUser('user');
       if (target.bot || target.id === user.id) return i.editReply('Không thể mời người này.');
@@ -267,11 +267,13 @@ async function handle(i) {
         return i.editReply(pending ? 'Đã huỷ lời mời.' : 'Người này chưa được mời vào phòng.');
       }
       await i.channel.permissionOverwrites.delete(target.id);
+      const kicked = await guild.members.fetch(target.id);
+      if (kicked.voice.channelId === i.channelId) await kicked.voice.disconnect();
       await i.channel.send(`<@${target.id}> đã bị đưa ra khỏi phòng.`);
       return i.editReply('Đã kick.');
     }
     await i.editReply('Đang đóng phòng...');
-    return i.channel.delete();
+    return db.voice[i.channelId] ? closeVoice(guild, i.channelId) : i.channel.delete();
   }
 
   if (i.isStringSelectMenu() && i.customId === 'buy') {
@@ -308,12 +310,11 @@ async function handle(i) {
   if (action === 'new' && arg === 'voice') {
     const old = Object.keys(db.voice).find(id => db.voice[id] === user.id);
     if (old && guild.channels.cache.has(old)) return i.editReply(`Bạn đã có phòng: <#${old}>`);
-    // Phòng voice công khai theo quyền của danh mục
-    const room = await guild.channels.create({
-      name: `Phòng của ${user.username}`, type: ChannelType.GuildVoice, parent: i.channel.parentId,
-    });
+    const room = await createRoom(guild, `Phòng của ${user.username}`, user.id,
+      { type: ChannelType.GuildVoice, parent: i.channel.parentId });
     db.voice[room.id] = user.id;
     save();
+    await room.send(`<@${user.id}> là chủ phòng.\n\`/moi @user\` để mời người\n\`/kick @user\` để đưa người ra\nNgắt kết nối để kết thúc phòng.`);
     const member = await guild.members.fetch(user.id);
     if (member.voice.channelId) await member.voice.setChannel(room);
     // Không ai vào sau 2 phút thì xoá
@@ -336,7 +337,8 @@ async function handle(i) {
       await room.send(`<@${user.id}> đã từ chối lời mời.`);
       return i.editReply('Bạn đã từ chối.');
     }
-    await room.permissionOverwrites.edit(user.id, { ViewChannel: true, SendMessages: true, ReadMessageHistory: true });
+    await room.permissionOverwrites.edit(user.id,
+      { ViewChannel: true, SendMessages: true, ReadMessageHistory: true, Connect: true, Speak: true });
     await room.send(`<@${user.id}> đã đồng ý và vào phòng.`);
     return i.editReply(`Bạn đã vào phòng: <#${room.id}>`);
   }
