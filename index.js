@@ -167,10 +167,20 @@ const commands = [
     .addUserOption(o => o.setName('user').setDescription('Người được mời').setRequired(true)),
   new SlashCommandBuilder().setName('kick').setDescription('Đưa người ra khỏi phòng của bạn')
     .addUserOption(o => o.setName('user').setDescription('Người cần kick').setRequired(true)),
+  new SlashCommandBuilder().setName('cammic').setDescription('Cấm mic một người trong phòng voice của bạn')
+    .addUserOption(o => o.setName('user').setDescription('Người bị cấm mic').setRequired(true)),
+  new SlashCommandBuilder().setName('momic').setDescription('Mở mic lại cho một người')
+    .addUserOption(o => o.setName('user').setDescription('Người được mở mic').setRequired(true)),
+  new SlashCommandBuilder().setName('matkhau').setDescription('Đặt mật khẩu cho phòng của bạn')
+    .addStringOption(o => o.setName('mk').setDescription('Để trống để xoá mật khẩu').setMinLength(4).setMaxLength(30)),
+  new SlashCommandBuilder().setName('vaophong').setDescription('Vào phòng bằng mật khẩu')
+    .addUserOption(o => o.setName('chuphong').setDescription('Chủ phòng').setRequired(true))
+    .addStringOption(o => o.setName('matkhau').setDescription('Mật khẩu phòng').setRequired(true)),
   new SlashCommandBuilder().setName('ketthuc').setDescription('Kết thúc phòng của bạn'),
 ];
 
 const busy = new Set();
+const wrongTries = new Map(); // chống dò mật khẩu
 
 async function handle(i) {
   const { guild, user } = i;
@@ -233,7 +243,26 @@ async function handle(i) {
         })));
       return i.editReply({ content: 'Danh sách đang bị đình chỉ:', components: [row(menu)] });
     }
-    // /moi, /kick và /ketthuc
+    if (cmd === 'vaophong') {
+      const tries = (wrongTries.get(user.id) || []).filter(t => Date.now() - t < 600000);
+      if (tries.length >= 5) return i.editReply('Sai quá nhiều lần, thử lại sau 10 phút.');
+      const ownerId = i.options.getUser('chuphong').id;
+      const password = i.options.getString('matkhau');
+      const room = [...(await guild.channels.fetch()).values()].find(c => c &&
+        (db.voice[c.id] === ownerId || c.topic === `owner:${ownerId}`) && db.pass?.[c.id] === password);
+      if (!room) {
+        wrongTries.set(user.id, [...tries, Date.now()]);
+        return i.editReply('Sai mật khẩu hoặc phòng không tồn tại.');
+      }
+      if (room.permissionOverwrites.cache.get(user.id)?.deny.has(P.ViewChannel)) {
+        return i.editReply('Bạn đã bị chủ phòng đuổi khỏi phòng này.');
+      }
+      await room.permissionOverwrites.edit(user.id,
+        { ViewChannel: true, SendMessages: true, ReadMessageHistory: true, Connect: true, Speak: true });
+      await room.send(`<@${user.id}> đã vào phòng bằng mật khẩu.`);
+      return i.editReply(`Bạn đã vào được: <#${room.id}>`);
+    }
+    // Các lệnh của chủ phòng
     if (i.channel.topic !== `owner:${user.id}` && db.voice[i.channelId] !== user.id) return i.editReply('Chỉ chủ phòng dùng được lệnh này trong phòng của mình.');
     if (cmd === 'moi') {
       const target = i.options.getUser('user');
@@ -263,14 +292,35 @@ async function handle(i) {
       const key = `${i.channelId}:${target.id}`;
       const pending = db.invites?.[key];
       if (pending) { delete db.invites[key]; save(); }
-      if (!i.channel.permissionOverwrites.cache.has(target.id)) {
-        return i.editReply(pending ? 'Đã huỷ lời mời.' : 'Người này chưa được mời vào phòng.');
-      }
-      await i.channel.permissionOverwrites.delete(target.id);
-      const kicked = await guild.members.fetch(target.id);
-      if (kicked.voice.channelId === i.channelId) await kicked.voice.disconnect();
+      const member = await guild.members.fetch(target.id);
+      if (member.permissions.has(P.Administrator)) return i.editReply('Không thể đuổi admin server.');
+      await i.channel.permissionOverwrites.edit(target.id, { ViewChannel: false, Connect: false });
+      if (member.voice.channelId === i.channelId) await member.voice.disconnect();
       await i.channel.send(`<@${target.id}> đã bị đưa ra khỏi phòng.`);
       return i.editReply('Đã kick.');
+    }
+    if (cmd === 'matkhau') {
+      const password = i.options.getString('mk');
+      db.pass ??= {};
+      if (password) db.pass[i.channelId] = password;
+      else delete db.pass[i.channelId];
+      save();
+      return i.editReply(password
+        ? `Đã đặt mật khẩu. Người khác vào bằng lệnh: /vaophong chuphong:@${user.username} matkhau:...`
+        : 'Đã xoá mật khẩu.');
+    }
+    if (cmd === 'cammic' || cmd === 'momic') {
+      if (!db.voice[i.channelId]) return i.editReply('Lệnh này chỉ dùng trong phòng voice.');
+      const target = i.options.getUser('user');
+      const member = await guild.members.fetch(target.id);
+      if (target.id === user.id || target.bot || member.permissions.has(P.Administrator)) {
+        return i.editReply('Không thể áp dụng cho người này.');
+      }
+      await i.channel.permissionOverwrites.edit(target.id, { Speak: cmd === 'momic' });
+      // Ngắt kết nối để quyền mới có hiệu lực ngay khi vào lại
+      if (member.voice.channelId === i.channelId) await member.voice.disconnect();
+      await i.channel.send(`<@${target.id}> ${cmd === 'momic' ? 'được mở mic' : 'bị cấm mic'}, hãy vào lại phòng.`);
+      return i.editReply('Xong.');
     }
     await i.editReply('Đang đóng phòng...');
     return db.voice[i.channelId] ? closeVoice(guild, i.channelId) : i.channel.delete();
@@ -314,7 +364,7 @@ async function handle(i) {
       { type: ChannelType.GuildVoice, parent: i.channel.parentId });
     db.voice[room.id] = user.id;
     save();
-    await room.send(`<@${user.id}> là chủ phòng.\n\`/moi @user\` để mời người\n\`/kick @user\` để đưa người ra\nNgắt kết nối để kết thúc phòng.`);
+    await room.send(`<@${user.id}> là chủ phòng.\n\`/moi @user\` để mời người\n\`/kick @user\` để đuổi người\n\`/cammic @user\`, \`/momic @user\` để cấm, mở mic\n\`/matkhau\` để đặt mật khẩu\nNgắt kết nối để kết thúc phòng.`);
     const member = await guild.members.fetch(user.id);
     if (member.voice.channelId) await member.voice.setChannel(room);
     // Không ai vào sau 2 phút thì xoá
