@@ -1,0 +1,297 @@
+require('dotenv').config();
+const fs = require('fs');
+const path = require('path');
+const {
+  Client, GatewayIntentBits, Events, ChannelType, PermissionFlagsBits: P, MessageFlags,
+  SlashCommandBuilder, ActionRowBuilder, ButtonBuilder, ButtonStyle,
+  StringSelectMenuBuilder, EmbedBuilder,
+} = require('discord.js');
+
+const { DISCORD_TOKEN, GUILD_ID, ADMIN_ROLE_ID, ADMIN_CHANNEL_ID } = process.env;
+const PRODUCTS = {
+  socap: { name: 'sơ cấp', price: 10000 },
+  trungcap: { name: 'trung cấp', price: 18000 },
+  dangcap: { name: 'đẳng cấp', price: 23000 },
+};
+const TEMP_ROLE = 'khacmua';
+const EPHEMERAL = MessageFlags.Ephemeral;
+
+// ---------- Lưu dữ liệu ----------
+const FILE = path.join(process.env.DATA_DIR || '.', 'data.json');
+let db = { payChannel: null, orders: {}, voice: {} };
+if (fs.existsSync(FILE)) db = { ...db, ...JSON.parse(fs.readFileSync(FILE, 'utf8')) };
+const save = () => fs.writeFileSync(FILE, JSON.stringify(db, null, 2));
+
+const client = new Client({
+  intents: [
+    GatewayIntentBits.Guilds, GatewayIntentBits.GuildMessages,
+    GatewayIntentBits.MessageContent, GatewayIntentBits.GuildVoiceStates,
+  ],
+});
+
+// ---------- Tiện ích ----------
+const row = (...c) => new ActionRowBuilder().addComponents(...c);
+const btn = (id, label, style = ButtonStyle.Primary) =>
+  new ButtonBuilder().setCustomId(id).setLabel(label).setStyle(style);
+const money = n => n.toLocaleString('vi-VN') + 'đ';
+
+async function getRole(guild, name) {
+  const roles = await guild.roles.fetch();
+  return roles.find(r => r.name === name) || guild.roles.create({ name });
+}
+
+function createRoom(guild, name, userId, extra = {}) {
+  const allow = [P.ViewChannel, P.SendMessages, P.ReadMessageHistory, P.Connect, P.Speak];
+  const overwrites = [
+    { id: guild.id, deny: [P.ViewChannel] },
+    { id: userId, allow },
+    { id: client.user.id, allow: [...allow, P.ManageChannels] },
+  ];
+  if (ADMIN_ROLE_ID) overwrites.push({ id: ADMIN_ROLE_ID, allow });
+  return guild.channels.create({ name, permissionOverwrites: overwrites, ...extra });
+}
+
+async function notifyAdmin(guild, text) {
+  try {
+    const target = ADMIN_CHANNEL_ID
+      ? await guild.channels.fetch(ADMIN_CHANNEL_ID)
+      : await guild.fetchOwner();
+    await target.send(text);
+  } catch (e) { console.error('Không báo được admin:', e.message); }
+}
+
+// ---------- Thanh toán ----------
+async function removeTempRole(guild, userId) {
+  if (Object.values(db.orders).some(o => o.userId === userId)) return;
+  const member = await guild.members.fetch(userId);
+  await member.roles.remove(await getRole(guild, TEMP_ROLE));
+}
+
+async function fulfill(guild, code) {
+  const order = db.orders[code];
+  if (!order) return false;
+  delete db.orders[code]; // xoá trước để không xử lý 2 lần
+  const product = PRODUCTS[order.product];
+  try {
+    const member = await guild.members.fetch(order.userId);
+    await member.roles.add(await getRole(guild, product.name));
+    save();
+    await removeTempRole(guild, order.userId);
+    const thanks = `🎉 Cảm ơn <@${order.userId}> đã mua role **${product.name}**! Thanh toán thành công.`;
+    const channel = await guild.channels.fetch(order.channelId).catch(() => null);
+    if (channel) {
+      await channel.send(`${thanks}\nPhòng sẽ tự đóng sau 1 phút.`);
+      setTimeout(() => channel.delete().catch(() => {}), 60000);
+    }
+    await member.send(thanks).catch(() => {});
+    return true;
+  } catch (e) {
+    db.orders[code] = order;
+    save();
+    await notifyAdmin(guild, `⚠️ Đơn ${code} đã nhận tiền nhưng cấp role lỗi: ${e.message}`);
+    return false;
+  }
+}
+
+async function buy(i) {
+  const key = i.values[0];
+  const product = PRODUCTS[key];
+  const old = Object.values(db.orders).find(o => o.userId === i.user.id);
+  if (old) return i.editReply(`Bạn đang có đơn chưa thanh toán: <#${old.channelId}>`);
+
+  let code;
+  const letters = 'BCDFGHKLMNPQRSTVXZ';
+  do {
+    code = 'DH' + Array.from({ length: 3 }, () => letters[Math.floor(Math.random() * letters.length)]).join('');
+  } while (db.orders[code]);
+
+  db.orders[code] = { userId: i.user.id, product: key, channelId: null };
+  try {
+    await i.member.roles.add(await getRole(i.guild, TEMP_ROLE));
+    const room = await createRoom(i.guild, `mua-${i.user.username}`, i.user.id);
+    db.orders[code].channelId = room.id;
+    save();
+    const qr = 'https://vietqr.app/img?bank=BIDV&acc=96247CN63G&template=compact&showinfo=true' +
+      `&holder=VU%20TIEN%20THINH&amount=${product.price}&des=${code}`;
+    await room.send({
+      content: `<@${i.user.id}>`,
+      embeds: [new EmbedBuilder()
+        .setTitle(`Thanh toán role ${product.name} - ${money(product.price)}`)
+        .setDescription(`Quét mã QR bên dưới.\nNội dung chuyển khoản: **${code}**\nVui lòng giữ nguyên nội dung và số tiền.`)
+        .setImage(qr)],
+      components: [row(
+        btn(`help:${code}`, 'Hỗ trợ'),
+        btn(`cancel:${code}`, 'Huỷ đơn', ButtonStyle.Danger),
+      )],
+    });
+    await i.editReply(`Đã tạo phòng thanh toán: <#${room.id}>`);
+  } catch (e) {
+    delete db.orders[code];
+    save();
+    throw e;
+  }
+}
+
+// ---------- Lệnh ----------
+const admin = (name, desc) => new SlashCommandBuilder()
+  .setName(name).setDescription(desc).setDefaultMemberPermissions(P.Administrator);
+
+const commands = [
+  admin('ticket', 'Tạo bảng mở phòng chat'),
+  admin('voice', 'Tạo bảng mở phòng voice'),
+  admin('pay', 'Tạo bảng bán role'),
+  admin('checkpay', 'Liên kết kênh SePay hoặc duyệt đơn thủ công')
+    .addStringOption(o => o.setName('ma').setDescription('Mã đơn cần duyệt tay')),
+  new SlashCommandBuilder().setName('moi').setDescription('Mời người vào phòng của bạn')
+    .addUserOption(o => o.setName('user').setDescription('Người được mời').setRequired(true)),
+  new SlashCommandBuilder().setName('ketthuc').setDescription('Kết thúc phòng của bạn'),
+];
+
+const busy = new Set();
+
+async function handle(i) {
+  const { guild, user } = i;
+  if (i.isChatInputCommand()) {
+    const cmd = i.commandName;
+    if (cmd === 'ticket' || cmd === 'voice') {
+      return i.reply({
+        content: 'Hãy ấn nút tạo phòng ở dưới để thảo luận',
+        components: [row(btn(`new:${cmd}`, 'Tạo phòng'))],
+      });
+    }
+    if (cmd === 'pay') {
+      const menu = new StringSelectMenuBuilder().setCustomId('buy').setPlaceholder('Chọn sản phẩm')
+        .addOptions(Object.entries(PRODUCTS).map(([value, p]) =>
+          ({ value, label: `${p.name} - ${p.price / 1000}k` })));
+      return i.reply({ content: 'Mua role vui lòng chọn sản phẩm', components: [row(menu)] });
+    }
+    await i.deferReply({ flags: EPHEMERAL });
+    if (cmd === 'checkpay') {
+      const code = i.options.getString('ma')?.trim().toUpperCase();
+      if (code) return i.editReply(await fulfill(guild, code) ? `Đã duyệt đơn ${code}.` : 'Không duyệt được đơn này.');
+      db.payChannel = i.channelId;
+      save();
+      return i.editReply(`Đã liên kết kênh này với SePay. Đơn đang chờ: ${Object.keys(db.orders).join(', ') || 'không có'}`);
+    }
+    // /moi và /ketthuc
+    if (i.channel.topic !== `owner:${user.id}`) return i.editReply('Chỉ chủ phòng dùng được lệnh này trong phòng của mình.');
+    if (cmd === 'moi') {
+      const target = i.options.getUser('user');
+      await i.channel.permissionOverwrites.edit(target, { ViewChannel: true, SendMessages: true, ReadMessageHistory: true });
+      await i.channel.send(`<@${target.id}> đã được mời vào phòng.`);
+      return i.editReply('Đã mời.');
+    }
+    await i.editReply('Đang đóng phòng...');
+    return i.channel.delete();
+  }
+
+  if (i.isStringSelectMenu() && i.customId === 'buy') {
+    await i.deferReply({ flags: EPHEMERAL });
+    return buy(i);
+  }
+  if (!i.isButton()) return;
+  await i.deferReply({ flags: EPHEMERAL });
+  const [action, arg] = i.customId.split(':');
+
+  if (action === 'new' && arg === 'ticket') {
+    const old = (await guild.channels.fetch()).find(c => c?.topic === `owner:${user.id}`);
+    if (old) return i.editReply(`Bạn đã có phòng: <#${old.id}>`);
+    const room = await createRoom(guild, `phong-${user.username}`, user.id,
+      { topic: `owner:${user.id}`, parent: i.channel.parentId });
+    await room.send(`<@${user.id}> là chủ phòng.\n\`/moi @user\` để mời người\n\`/ketthuc\` để kết thúc phòng`);
+    return i.editReply(`Đã tạo phòng: <#${room.id}>`);
+  }
+
+  if (action === 'new' && arg === 'voice') {
+    const old = Object.keys(db.voice).find(id => db.voice[id] === user.id);
+    if (old && guild.channels.cache.has(old)) return i.editReply(`Bạn đã có phòng: <#${old}>`);
+    // Phòng voice công khai theo quyền của danh mục
+    const room = await guild.channels.create({
+      name: `Phòng của ${user.username}`, type: ChannelType.GuildVoice, parent: i.channel.parentId,
+    });
+    db.voice[room.id] = user.id;
+    save();
+    const member = await guild.members.fetch(user.id);
+    if (member.voice.channelId) await member.voice.setChannel(room);
+    // Không ai vào sau 2 phút thì xoá
+    setTimeout(() => {
+      if (db.voice[room.id] && guild.voiceStates.cache.get(user.id)?.channelId !== room.id) closeVoice(guild, room.id);
+    }, 120000);
+    return i.editReply(`Vào phòng: <#${room.id}>. Khi bạn ngắt kết nối, phòng sẽ kết thúc.`);
+  }
+
+  const order = db.orders[arg];
+  if (!order) return i.editReply('Đơn này không còn hiệu lực.');
+  if (order.userId !== user.id) return i.editReply('Đây không phải đơn của bạn.');
+  if (action === 'help') {
+    await notifyAdmin(guild, `🆘 <@${user.id}> cần hỗ trợ đơn **${arg}** (${PRODUCTS[order.product].name}) tại <#${order.channelId}>`);
+    return i.editReply('Đã gửi yêu cầu, admin sẽ hỗ trợ bạn.');
+  }
+  if (action === 'cancel') {
+    delete db.orders[arg];
+    save();
+    await removeTempRole(guild, user.id);
+    await i.editReply('Đã huỷ đơn.');
+    return i.channel.delete();
+  }
+}
+
+client.on(Events.InteractionCreate, async i => {
+  const key = i.user.id;
+  if (busy.has(key)) return i.reply({ content: 'Đợi một chút nhé.', flags: EPHEMERAL }).catch(() => {});
+  busy.add(key);
+  try { await handle(i); }
+  catch (e) {
+    console.error(e);
+    if (i.deferred) await i.editReply('Có lỗi, hãy báo admin.').catch(() => {});
+  } finally { busy.delete(key); }
+});
+
+// ---------- Đọc thông báo SePay ----------
+client.on(Events.MessageCreate, async msg => {
+  if (msg.channelId !== db.payChannel) return;
+  // Chỉ đọc tin của bot/webhook khác, bỏ qua tin người thường gõ
+  if (msg.author.id === client.user.id || !(msg.author.bot || msg.webhookId)) return;
+  const text = [
+    msg.content,
+    ...msg.embeds.flatMap(e => [e.title, e.description, e.footer?.text,
+      ...e.fields.map(f => `${f.name}: ${f.value}`)]),
+  ].filter(Boolean).join('\n').replace(/[*`_|]/g, '');
+  console.log('Tin SePay:\n' + text);
+
+  const code = Object.keys(db.orders).find(c => text.toUpperCase().includes(c));
+  if (!code) return;
+  const num = '(\\d{1,3}(?:[.,]\\d{3})+|\\d{4,})';
+  const found = text.match(new RegExp(`\\+\\s*${num}`)) ||
+    text.match(new RegExp(`số tiền[^\\d-]{0,15}${num}`, 'i'));
+  const amount = found ? Number(found[1].replace(/[.,]/g, '')) : 0;
+  const price = PRODUCTS[db.orders[code].product].price;
+  if (amount < price) {
+    return notifyAdmin(msg.guild, `⚠️ Đơn ${code}: nhận ${money(amount)}, cần ${money(price)}. Kiểm tra lại, duyệt tay bằng /checkpay ma:${code}`);
+  }
+  await fulfill(msg.guild, code);
+});
+
+// ---------- Voice ----------
+async function closeVoice(guild, id) {
+  delete db.voice[id];
+  save();
+  await guild.channels.cache.get(id)?.delete().catch(console.error);
+}
+
+client.on(Events.VoiceStateUpdate, (before, after) => {
+  const id = before.channelId;
+  if (id && id !== after.channelId && db.voice[id] === before.id) closeVoice(before.guild, id);
+});
+
+client.once(Events.ClientReady, async () => {
+  const guild = await client.guilds.fetch(GUILD_ID);
+  await guild.commands.set(commands);
+  // Dọn phòng voice còn sót sau khi khởi động lại
+  for (const [id, owner] of Object.entries(db.voice)) {
+    if (guild.voiceStates.cache.get(owner)?.channelId !== id) await closeVoice(guild, id);
+  }
+  console.log(`Bot đã chạy: ${client.user.tag}`);
+});
+
+client.login(DISCORD_TOKEN);
