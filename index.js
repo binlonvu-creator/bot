@@ -97,6 +97,7 @@ async function fulfill(guild, code) {
 async function buy(i) {
   const key = i.values[0];
   const product = db.products[key];
+  if (!product) return i.editReply('Sản phẩm này đã được gỡ khỏi cửa hàng.');
   const old = Object.values(db.orders).find(o => o.userId === i.user.id);
   if (old) return i.editReply(`Bạn đang có đơn chưa thanh toán: <#${old.channelId}>`);
 
@@ -167,6 +168,12 @@ const commands = [
   admin('adrole', 'Thêm role vào cửa hàng /pay')
     .addStringOption(o => o.setName('ten').setDescription('Tên role').setRequired(true).setMaxLength(50))
     .addIntegerOption(o => o.setName('gia').setDescription('Giá (đồng), ví dụ 30000').setRequired(true).setMinValue(2000)),
+  admin('suarole', 'Chỉnh role đang bán trong /pay')
+    .addRoleOption(o => o.setName('role').setDescription('Role cần chỉnh').setRequired(true))
+    .addStringOption(o => o.setName('tenmoi').setDescription('Tên mới').setMaxLength(50))
+    .addIntegerOption(o => o.setName('gia').setDescription('Giá mới (đồng)').setMinValue(2000))
+    .addStringOption(o => o.setName('mau').setDescription('Màu mới, ví dụ #ff8800'))
+    .addBooleanOption(o => o.setName('xoa').setDescription('Gỡ khỏi cửa hàng')),
   new SlashCommandBuilder().setName('moi').setDescription('Mời người vào phòng của bạn')
     .addUserOption(o => o.setName('user').setDescription('Người được mời').setRequired(true)),
   new SlashCommandBuilder().setName('kick').setDescription('Đưa người ra khỏi phòng của bạn')
@@ -233,6 +240,33 @@ async function handle(i) {
       db.products[key] = { name, price };
       save();
       return i.editReply(`Đã thêm **${name}** giá ${money(price)}. Gõ lại /pay để đăng menu mới.`);
+    }
+    if (cmd === 'suarole') {
+      const role = await guild.roles.fetch(i.options.getRole('role').id);
+      const key = Object.keys(db.products).find(k => db.products[k].name === role.name);
+      if (!key) return i.editReply('Role này chưa có trong cửa hàng. Dùng /adrole để thêm.');
+      if (i.options.getBoolean('xoa')) {
+        if (Object.values(db.orders).some(o => o.product === key)) {
+          return i.editReply('Đang có đơn chờ thanh toán role này, chưa gỡ được.');
+        }
+        delete db.products[key];
+        save();
+        return i.editReply(`Đã gỡ **${role.name}** khỏi cửa hàng. Gõ lại /pay để cập nhật menu.`);
+      }
+      const name = i.options.getString('tenmoi')?.trim();
+      const price = i.options.getInteger('gia');
+      const color = i.options.getString('mau')?.trim();
+      if (!name && !price && !color) return i.editReply('Hãy nhập ít nhất một mục cần chỉnh.');
+      if (color && !/^#[0-9a-f]{6}$/i.test(color)) return i.editReply('Màu phải có dạng #ff8800.');
+      if (name && (name === TEMP_ROLE || (await guild.roles.fetch()).some(r => r.name === name && r.id !== role.id))) {
+        return i.editReply('Tên này đã được dùng.');
+      }
+      if ((name || color) && !role.editable) return i.editReply('Hãy kéo role của bot lên cao hơn role này.');
+      if (name || color) await role.edit({ ...(name && { name }), ...(color && { color }) });
+      if (name) db.products[key].name = name;
+      if (price) db.products[key].price = price;
+      save();
+      return i.editReply(`Đã cập nhật **${db.products[key].name}** - ${money(db.products[key].price)}. Gõ lại /pay để cập nhật menu.`);
     }
     if (cmd === 'dongphong') {
       const isVoice = Boolean(db.voice[i.channelId]);
