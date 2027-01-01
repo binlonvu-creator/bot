@@ -6,6 +6,7 @@ const {
   SlashCommandBuilder, ActionRowBuilder, ButtonBuilder, ButtonStyle,
   StringSelectMenuBuilder, EmbedBuilder,
 } = require('discord.js');
+const roblox = require('./roblox');
 
 const { DISCORD_TOKEN, GUILD_ID, ADMIN_ROLE_ID, ADMIN_CHANNEL_ID } = process.env;
 const PRODUCTS = {
@@ -188,6 +189,7 @@ const commands = [
     .addUserOption(o => o.setName('chuphong').setDescription('Chủ phòng').setRequired(true))
     .addStringOption(o => o.setName('matkhau').setDescription('Mật khẩu phòng').setRequired(true)),
   new SlashCommandBuilder().setName('ketthuc').setDescription('Kết thúc phòng của bạn'),
+  ...roblox.commands,
 ];
 
 const busy = new Set();
@@ -210,6 +212,7 @@ async function handle(i) {
       return i.reply({ content: 'Mua role vui lòng chọn sản phẩm', components: [row(menu)] });
     }
     await i.deferReply({ flags: EPHEMERAL });
+    if (roblox.names.includes(cmd)) return roblox.handle(i);
     if (cmd === 'checkpay') {
       const code = i.options.getString('ma')?.trim().toUpperCase();
       if (code) return i.editReply(await fulfill(guild, code) ? `Đã duyệt đơn ${code}.` : 'Không duyệt được đơn này.');
