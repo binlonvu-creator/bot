@@ -20,6 +20,7 @@ const EPHEMERAL = MessageFlags.Ephemeral;
 const FILE = path.join(process.env.DATA_DIR || '.', 'data.json');
 let db = { payChannel: null, orders: {}, voice: {} };
 if (fs.existsSync(FILE)) db = { ...db, ...JSON.parse(fs.readFileSync(FILE, 'utf8')) };
+db.products ??= PRODUCTS;
 const save = () => fs.writeFileSync(FILE, JSON.stringify(db, null, 2));
 
 const client = new Client({
@@ -71,7 +72,7 @@ async function fulfill(guild, code) {
   const order = db.orders[code];
   if (!order) return false;
   delete db.orders[code]; // xoá trước để không xử lý 2 lần
-  const product = PRODUCTS[order.product];
+  const product = db.products[order.product];
   try {
     const member = await guild.members.fetch(order.userId);
     await member.roles.add(await getRole(guild, product.name));
@@ -95,7 +96,7 @@ async function fulfill(guild, code) {
 
 async function buy(i) {
   const key = i.values[0];
-  const product = PRODUCTS[key];
+  const product = db.products[key];
   const old = Object.values(db.orders).find(o => o.userId === i.user.id);
   if (old) return i.editReply(`Bạn đang có đơn chưa thanh toán: <#${old.channelId}>`);
 
@@ -105,7 +106,7 @@ async function buy(i) {
     code = 'DH' + Array.from({ length: 3 }, () => letters[Math.floor(Math.random() * letters.length)]).join('');
   } while (db.orders[code]);
 
-  db.orders[code] = { userId: i.user.id, product: key, channelId: null, createdAt: Date.now() };
+  db.orders[code] = { userId: i.user.id, product: key, price: product.price, channelId: null, createdAt: Date.now() };
   try {
     await i.member.roles.add(await getRole(i.guild, TEMP_ROLE));
     const room = await createRoom(i.guild, `mua-${i.user.username}`, i.user.id);
@@ -163,6 +164,9 @@ const commands = [
     .addStringOption(o => o.setName('thoigian').setDescription('Ví dụ: 30s, 10p, 2t, 1t30p'))
     .addStringOption(o => o.setName('lydo').setDescription('Lý do').setMaxLength(200)),
   admin('huydinhchi', 'Huỷ đình chỉ tạo phòng'),
+  admin('adrole', 'Thêm role vào cửa hàng /pay')
+    .addStringOption(o => o.setName('ten').setDescription('Tên role').setRequired(true).setMaxLength(50))
+    .addIntegerOption(o => o.setName('gia').setDescription('Giá (đồng), ví dụ 30000').setRequired(true).setMinValue(2000)),
   new SlashCommandBuilder().setName('moi').setDescription('Mời người vào phòng của bạn')
     .addUserOption(o => o.setName('user').setDescription('Người được mời').setRequired(true)),
   new SlashCommandBuilder().setName('kick').setDescription('Đưa người ra khỏi phòng của bạn')
@@ -194,8 +198,8 @@ async function handle(i) {
     }
     if (cmd === 'pay') {
       const menu = new StringSelectMenuBuilder().setCustomId('buy').setPlaceholder('Chọn sản phẩm')
-        .addOptions(Object.entries(PRODUCTS).map(([value, p]) =>
-          ({ value, label: `${p.name} - ${p.price / 1000}k` })));
+        .addOptions(Object.entries(db.products).map(([value, p]) =>
+          ({ value, label: `${p.name} - ${money(p.price)}` })));
       return i.reply({ content: 'Mua role vui lòng chọn sản phẩm', components: [row(menu)] });
     }
     await i.deferReply({ flags: EPHEMERAL });
@@ -213,6 +217,22 @@ async function handle(i) {
       let count = 0;
       for (const m of [...messages.values()].reverse()) if (await checkPayment(m)) count++;
       return i.editReply(`Đã kiểm tra ${messages.size} tin nhắn, cấp role cho ${count} đơn. Từ giờ bot tự theo dõi kênh này.`);
+    }
+    if (cmd === 'adrole') {
+      const name = i.options.getString('ten').trim();
+      const price = i.options.getInteger('gia');
+      if (!name || name === TEMP_ROLE) return i.editReply('Tên role không hợp lệ.');
+      const key = Object.keys(db.products).find(k => db.products[k].name === name) || `p${Date.now()}`;
+      if (!db.products[key] && Object.keys(db.products).length >= 25) return i.editReply('Menu chỉ chứa tối đa 25 role.');
+      const role = await getRole(guild, name);
+      // Không bán role có quyền quản trị hoặc cao hơn bot
+      const risky = [P.Administrator, P.ManageGuild, P.ManageRoles, P.ManageChannels, P.BanMembers, P.KickMembers];
+      if (role.id === guild.id || !role.editable || risky.some(p => role.permissions.has(p))) {
+        return i.editReply('Không thể bán role này (có quyền quản trị hoặc nằm cao hơn bot).');
+      }
+      db.products[key] = { name, price };
+      save();
+      return i.editReply(`Đã thêm **${name}** giá ${money(price)}. Gõ lại /pay để đăng menu mới.`);
     }
     if (cmd === 'dongphong') {
       const isVoice = Boolean(db.voice[i.channelId]);
@@ -397,7 +417,7 @@ async function handle(i) {
   if (!order) return i.editReply('Đơn này không còn hiệu lực.');
   if (order.userId !== user.id) return i.editReply('Đây không phải đơn của bạn.');
   if (action === 'help') {
-    await notifyAdmin(guild, `🆘 <@${user.id}> cần hỗ trợ đơn **${arg}** (${PRODUCTS[order.product].name}) tại <#${order.channelId}>`);
+    await notifyAdmin(guild, `🆘 <@${user.id}> cần hỗ trợ đơn **${arg}** (${db.products[order.product].name}) tại <#${order.channelId}>`);
     return i.editReply('Đã gửi yêu cầu, admin sẽ hỗ trợ bạn.');
   }
   if (action === 'cancel') {
@@ -438,7 +458,7 @@ async function checkPayment(msg) {
   const found = text.match(new RegExp(`\\+\\s*${num}`)) ||
     text.match(new RegExp(`số tiền[^\\d-]{0,15}${num}`, 'i'));
   const amount = found ? Number(found[1].replace(/[.,]/g, '')) : 0;
-  const price = PRODUCTS[db.orders[code].product].price;
+  const price = db.orders[code].price ?? db.products[db.orders[code].product].price;
   if (amount < price) {
     await notifyAdmin(msg.guild, `⚠️ Đơn ${code}: nhận ${money(amount)}, cần ${money(price)}. Kiểm tra lại, duyệt tay bằng /checkpay ma:${code}`);
     return false;
